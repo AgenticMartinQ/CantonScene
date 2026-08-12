@@ -1603,9 +1603,22 @@ async function downloadOptionalStorageObject(bucket, path) {
       authorization: `Bearer ${secretKey()}`,
     },
   });
-  if (response.status === 404) return null;
-  if (!response.ok) throw new Error(`Supabase storage download failed: ${response.status} ${(await response.text()).slice(0, 240)}`);
+  if (!response.ok) {
+    const errorText = await response.text();
+    if (isMissingStorageObject(response.status, errorText)) return null;
+    throw new Error(`Supabase storage download failed: ${response.status} ${errorText.slice(0, 240)}`);
+  }
   return Buffer.from(await response.arrayBuffer());
+}
+
+export function isMissingStorageObject(status, errorText) {
+  if (status === 404) return true;
+  try {
+    const error = JSON.parse(errorText);
+    return String(error.statusCode || "") === "404" || error.code === "NoSuchKey" || error.error === "not_found";
+  } catch {
+    return /\bNoSuchKey\b|\bObject not found\b/i.test(errorText);
+  }
 }
 
 async function deleteSupabaseStorageObjects(bucket, paths) {
