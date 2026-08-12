@@ -958,23 +958,31 @@ export default function App() {
 
   async function runProcessingStageWithStatus(sceneId, stage) {
     let settled = false;
+    let outcome = null;
     const request = processScene(sceneId, stage).then(
-      (value) => ({ value }),
-      (error) => ({ error }),
+      (value) => { outcome = { value }; },
+      (error) => { outcome = { error }; },
     ).finally(() => { settled = true; });
-    while (!settled) {
+    while (true) {
       await new Promise((resolve) => window.setTimeout(resolve, 700));
-      if (settled) break;
       try {
         const status = await getSceneStatus(sceneId);
         if (status.processingStage) setProcessingStage(status.processingStage);
+        if (processingStageCompleted(status, stage)) return status;
       } catch (error) {
         console.warn("Scene status poll failed", error);
       }
+      if (settled) break;
     }
-    const outcome = await request;
+    await request;
     if (outcome.error) throw outcome.error;
     return outcome.value;
+  }
+
+  function processingStageCompleted(status, stage) {
+    if (stage === "analyze") return Boolean(status?.englishSummary) && ["cantonese", "audio"].includes(status?.processingStage);
+    if (stage === "localize") return status?.status === "ready" && Boolean(status?.cantoneseSummary);
+    return false;
   }
 
   function clearProcessingTimers() {
