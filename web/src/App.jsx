@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { cleanupTemporaryMedia, createScene, generateSceneAudio, getEmailFromAuthSession, getSignedMediaUrl } from "./api.js";
+import { cleanupTemporaryMedia, createScene, generateSceneAudio, getEmailFromAuthSession, getSceneStatus, getSignedMediaUrl, processScene } from "./api.js";
 import { getDailyDemoScene } from "./mockData.js";
 import {
   clearTemporaryVideoMedia,
@@ -901,10 +901,10 @@ export default function App() {
     setCurrentMediaBlob({ type, mediaBlob: aiMediaBlob, mediaUrl, fileName: aiFileName });
     try {
       setProcessing(true);
-      startProcessingStages(type);
+      setProcessingStage("upload");
       const identity = options.identityOverride || {};
       setToast("Uploading...");
-      const scene = await createScene({
+      let scene = await createScene({
         type,
         mediaBlob: aiMediaBlob,
         fileName: aiFileName,
@@ -913,6 +913,13 @@ export default function App() {
         trialEmail: identity.email || trialEmail,
         trialUserId: identity.userId || trialUserId,
       });
+      if (type === "video" && scene.status === "processing") {
+        setProcessingStage("objects");
+        const analyzed = await runProcessingStageWithStatus(scene.id, "analyze");
+        setProcessingStage("cantonese");
+        const localized = await runProcessingStageWithStatus(scene.id, "localize");
+        scene = { ...scene, ...analyzed, ...localized };
+      }
       if (scene.processingProfile) {
         console.table(profileStepsWithModels(scene.processingProfile, type));
         console.info("CantonScene processing profile", scene.processingProfile);
@@ -934,7 +941,10 @@ export default function App() {
     } catch (error) {
       console.warn(error);
       if (type === "video") {
-        setToast(isPayloadTooLargeError(error) ? "Video clip is too large. Try a shorter hold." : "Video analysis failed. Please try again.");
+        const adminDiagnostic = DEV_UNLIMITED_EMAILS.has((trialEmail || "").toLowerCase())
+          ? ` ${error.diagnostic || ""}${error.requestId ? ` Request ${error.requestId}.` : ""}`
+          : "";
+        setToast(isPayloadTooLargeError(error) ? "Video clip is too large. Try a shorter hold." : `Video analysis failed. Please try again.${adminDiagnostic}`);
         createFailedVideoScene(mediaUrl, fileName);
       } else {
         setToast("Photo analysis failed. Please try again.");
@@ -946,20 +956,30 @@ export default function App() {
     }
   }
 
+  async function runProcessingStageWithStatus(sceneId, stage) {
+    let settled = false;
+    const request = processScene(sceneId, stage).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    ).finally(() => { settled = true; });
+    while (!settled) {
+      await new Promise((resolve) => window.setTimeout(resolve, 700));
+      if (settled) break;
+      try {
+        const status = await getSceneStatus(sceneId);
+        if (status.processingStage) setProcessingStage(status.processingStage);
+      } catch (error) {
+        console.warn("Scene status poll failed", error);
+      }
+    }
+    const outcome = await request;
+    if (outcome.error) throw outcome.error;
+    return outcome.value;
+  }
+
   function clearProcessingTimers() {
     processingTimersRef.current.forEach((timer) => window.clearTimeout(timer));
     processingTimersRef.current = [];
-  }
-
-  function startProcessingStages(type) {
-    clearProcessingTimers();
-    setProcessingStage("upload");
-    const stages = [
-      [900, "objects"],
-      [3800, "cantonese"],
-    ];
-    if (type === "video") stages.push([7000, "audio"]);
-    processingTimersRef.current = stages.map(([delay, stage]) => window.setTimeout(() => setProcessingStage(stage), delay));
   }
 
   function processingStepsFor(type = "photo") {
