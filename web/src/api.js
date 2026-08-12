@@ -16,10 +16,33 @@ export async function createScene({ type, mediaBlob, fileName, detailLevel, vide
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`Scene API failed: ${response.status} ${errorText}`);
+    throw apiError("Scene API", response, errorText);
   }
 
   return response.json();
+}
+
+export async function processScene(sceneId, stage) {
+  const response = await fetch(`/api/scenes/${encodeURIComponent(sceneId)}/process?stage=${encodeURIComponent(stage)}`, { method: "POST" });
+  if (!response.ok) throw apiError("Scene processing API", response, await response.text());
+  return response.json();
+}
+
+export async function getSceneStatus(sceneId) {
+  const response = await fetch(`/api/scenes/${encodeURIComponent(sceneId)}`);
+  if (!response.ok) throw apiError("Scene status API", response, await response.text());
+  return response.json();
+}
+
+function apiError(label, response, errorText) {
+  let details = {};
+  try { details = JSON.parse(errorText); } catch {}
+  const error = new Error(`${label} failed: ${response.status} ${details.error || errorText}`);
+  error.status = response.status;
+  error.requestId = details.requestId || response.headers.get("x-request-id") || "";
+  error.stage = details.stage || "";
+  error.diagnostic = details.diagnostic || "";
+  return error;
 }
 
 export async function generateSceneAudio(sceneId) {

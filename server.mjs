@@ -25,6 +25,8 @@ const mimeTypes = {
 };
 
 export async function handleNodeRequest(req, res) {
+  const requestId = String(req.headers?.["x-request-id"] || randomUUID());
+  res.setHeader("x-request-id", requestId);
   try {
     if (req.url === "/api/health") {
       return sendJson(res, {
@@ -60,7 +62,15 @@ export async function handleNodeRequest(req, res) {
     }
 
     if (req.url === "/api/scenes" && req.method === "POST") {
-      return await handleCreateScene(req, res);
+      return await handleCreateScene(req, res, requestId);
+    }
+
+    if (req.url?.match(/^\/api\/scenes\/[0-9a-f-]{36}\/process(?:\?|$)/i) && req.method === "POST") {
+      return await handleProcessScene(req, res, requestId);
+    }
+
+    if (req.url?.match(/^\/api\/scenes\/[0-9a-f-]{36}(?:\?|$)/i) && req.method === "GET") {
+      return await handleGetSceneStatus(req, res, requestId);
     }
 
     if (req.url?.startsWith("/api/scenes/") && req.url.endsWith("/audio") && req.method === "POST") {
@@ -73,8 +83,8 @@ export async function handleNodeRequest(req, res) {
 
     return serveStatic(req, res);
   } catch (error) {
-    console.error(error);
-    return sendJson(res, { error: error.message || "Server error" }, 500);
+    console.error(`[${requestId}]`, error);
+    return sendJson(res, { error: error.message || "Server error", requestId }, 500);
   }
 }
 
@@ -90,8 +100,8 @@ function isDirectRun() {
   return process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 }
 
-async function handleCreateScene(req, res) {
-  requireEnv(["SUPABASE_URL", "GEMINI_API_KEY"]);
+async function handleCreateScene(req, res, requestId) {
+  requireEnv(["SUPABASE_URL"]);
   if (!secretKey()) throw new Error("Missing SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY");
   const profiler = createProfiler();
 
@@ -113,6 +123,8 @@ async function handleCreateScene(req, res) {
   if (!media || typeof media === "string") {
     return sendJson(res, { error: "Missing media file" }, 400);
   }
+  if (sceneType === "video" || photoUnderstandingProvider() === "openai") requireEnv(["OPENAI_API_KEY"]);
+  if (sceneType !== "video" && photoUnderstandingProvider() !== "openai") requireEnv(["GEMINI_API_KEY"]);
 
   if (trialUserId || trialEmail) {
     await ensureAppUser({ userId: trialUserId, email: trialEmail });
@@ -148,6 +160,44 @@ async function handleCreateScene(req, res) {
     file_size_bytes: media.size,
   });
   profiler.mark("insert_media_asset");
+
+  if (mediaType === "video") {
+    requireEnv(["OPENAI_API_KEY"]);
+    if (!videoFrames.length) throw new Error("No sampled video frames were received");
+    await Promise.all(videoFrames.map((frame, index) => uploadToSupabaseStorage(
+      "media",
+      `anonymous/${sceneId}/frames/${String(index + 1).padStart(2, "0")}.jpg`,
+      frame.buffer,
+      frame.mimeType,
+    )));
+    const [scene] = await supabaseInsert("learning_scenes", {
+      id: sceneId,
+      user_id: trialUserId || null,
+      trial_email: trialEmail || null,
+      media_asset_id: mediaAsset.id,
+      scene_type: "video",
+      status: "processing",
+      detail_level: detailLevel,
+    });
+    const [job] = await supabaseInsert("ai_processing_jobs", {
+      learning_scene_id: scene.id,
+      job_type: "vision",
+      status: "queued",
+    });
+    return sendJson(res, {
+      id: scene.id,
+      type: "video",
+      status: "processing",
+      processingStage: "objects",
+      jobId: job.id,
+      requestId,
+      userId: scene.user_id || "",
+      trialEmail: scene.trial_email || "",
+      storagePath,
+      mediaUrl: signedMediaUrl,
+      objects: [],
+    }, 202);
+  }
 
   const analysis = await analyzeSceneMedia({
     buffer: mediaBuffer,
@@ -252,6 +302,116 @@ async function handleCreateScene(req, res) {
       ...profiler.summary(),
       models: processingProfileModels(mediaType),
     },
+  });
+}
+
+async function handleProcessScene(req, res, requestId) {
+  requireEnv(["SUPABASE_URL", "OPENAI_API_KEY"]);
+  if (!secretKey()) throw new Error("Missing SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY");
+  const url = new URL(req.url, `http://localhost:${port}`);
+  const sceneId = url.pathname.match(/^\/api\/scenes\/([0-9a-f-]{36})\/process$/i)?.[1] || "";
+  const requestedStage = url.searchParams.get("stage") || "analyze";
+  const [scene] = await supabaseSelect(
+    "learning_scenes",
+    "id,user_id,trial_email,media_asset_id,scene_type,status,english_summary,cantonese_summary,jyutping_summary,detail_level",
+    `id=eq.${encodeURIComponent(sceneId)}&limit=1`,
+  );
+  if (!scene) return sendJson(res, { error: "Scene not found", requestId }, 404);
+  if (scene.scene_type !== "video") return sendJson(res, { error: "Staged processing is only used for video", requestId }, 400);
+
+  try {
+    if (requestedStage === "analyze") {
+      if (scene.english_summary && scene.status !== "failed") {
+        return sendJson(res, { id: sceneId, type: "video", status: "processing", processingStage: "cantonese", englishSummary: scene.english_summary, requestId });
+      }
+      const [job] = await supabaseSelect("ai_processing_jobs", "id,attempt_count", `learning_scene_id=eq.${scene.id}&job_type=eq.vision&order=created_at.desc&limit=1`);
+      if (job) await supabaseUpdate("ai_processing_jobs", { status: "running", attempt_count: Number(job.attempt_count || 0) + 1, error_message: null }, `id=eq.${job.id}`);
+      const frames = (await Promise.all(Array.from({ length: 10 }, (_, index) => downloadOptionalStorageObject(
+        "media",
+        `anonymous/${sceneId}/frames/${String(index + 1).padStart(2, "0")}.jpg`,
+      )))).filter(Boolean).map((buffer) => ({ buffer, mimeType: "image/jpeg" }));
+      if (!frames.length) throw new Error("Stored video frames are missing");
+      const analysis = await analyzeVideoFramesWithOpenAi({ frames, mediaBytes: frames.reduce((sum, frame) => sum + frame.buffer.byteLength, 0) });
+      await supabaseUpdate("learning_scenes", { english_summary: analysis.english_summary, status: "processing", updated_at: new Date().toISOString() }, `id=eq.${sceneId}`);
+      await supabaseInsert("scene_descriptions", {
+        learning_scene_id: sceneId,
+        language: "english",
+        description_type: "video_scene",
+        text: analysis.english_summary,
+        source_model: openAiVideoModel(),
+        qa_status: "approved",
+      });
+      if (job) await supabaseUpdate("ai_processing_jobs", { status: "complete", completed_at: new Date().toISOString(), error_message: null }, `id=eq.${job.id}`);
+      await supabaseInsert("ai_processing_jobs", { learning_scene_id: sceneId, job_type: "cantonese_expression", status: "queued" });
+      return sendJson(res, { id: sceneId, type: "video", status: "processing", processingStage: "cantonese", englishSummary: analysis.english_summary, requestId });
+    }
+
+    if (requestedStage === "localize") {
+      if (scene.cantonese_summary && scene.jyutping_summary && scene.status === "ready") {
+        return sendJson(res, { id: sceneId, type: "video", status: "ready", processingStage: "audio", englishSummary: scene.english_summary, cantoneseSummary: scene.cantonese_summary, jyutpingSummary: scene.jyutping_summary, objects: [], audioStatus: "pending", requestId });
+      }
+      if (!scene.english_summary) return sendJson(res, { error: "Video analysis has not completed", requestId }, 409);
+      const [job] = await supabaseSelect("ai_processing_jobs", "id,attempt_count", `learning_scene_id=eq.${scene.id}&job_type=eq.cantonese_expression&order=created_at.desc&limit=1`);
+      if (job) await supabaseUpdate("ai_processing_jobs", { status: "running", attempt_count: Number(job.attempt_count || 0) + 1, error_message: null }, `id=eq.${job.id}`);
+      const analysis = normalizeAnalysis({ english_summary: scene.english_summary, objects: [] }, { allowEmptyObjects: true });
+      const localized = await localizeAndQaCantonese(analysis, { sceneType: "video", mediaBytes: 0 });
+      await supabaseUpdate("learning_scenes", {
+        cantonese_summary: localized.scene.cantonese,
+        jyutping_summary: localized.scene.jyutping,
+        status: "ready",
+        updated_at: new Date().toISOString(),
+      }, `id=eq.${sceneId}`);
+      await supabaseInsert("scene_descriptions", {
+        learning_scene_id: sceneId,
+        language: "cantonese",
+        description_type: "video_scene",
+        text: localized.scene.cantonese,
+        jyutping: localized.scene.jyutping,
+        source_model: env.OPENAI_TEXT_MODEL || "gpt-5",
+        qa_status: localized.qa_status === "pass" || localized.qa_status === "revised" ? "approved" : "pending",
+      });
+      if (job) await supabaseUpdate("ai_processing_jobs", { status: "complete", completed_at: new Date().toISOString(), error_message: null }, `id=eq.${job.id}`);
+      return sendJson(res, {
+        id: sceneId,
+        type: "video",
+        status: "ready",
+        processingStage: "audio",
+        englishSummary: scene.english_summary,
+        cantoneseSummary: localized.scene.cantonese,
+        jyutpingSummary: localized.scene.jyutping,
+        objects: [],
+        audioStatus: "pending",
+        requestId,
+      });
+    }
+    return sendJson(res, { error: `Unknown processing stage: ${requestedStage}`, requestId }, 400);
+  } catch (error) {
+    const jobType = requestedStage === "localize" ? "cantonese_expression" : "vision";
+    const [job] = await supabaseSelect("ai_processing_jobs", "id", `learning_scene_id=eq.${scene.id}&job_type=eq.${jobType}&order=created_at.desc&limit=1`).catch(() => []);
+    if (job) await supabaseUpdate("ai_processing_jobs", { status: "failed", error_message: String(error.message || error).slice(0, 500), completed_at: new Date().toISOString() }, `id=eq.${job.id}`).catch(() => {});
+    await supabaseUpdate("learning_scenes", { status: "failed", updated_at: new Date().toISOString() }, `id=eq.${sceneId}`).catch(() => {});
+    console.error(`[${requestId}] video ${requestedStage} failed`, error);
+    return sendJson(res, { error: "Video processing failed", diagnostic: safeDiagnostic(error), stage: requestedStage, requestId }, 500);
+  }
+}
+
+async function handleGetSceneStatus(req, res, requestId) {
+  requireEnv(["SUPABASE_URL"]);
+  const sceneId = new URL(req.url, `http://localhost:${port}`).pathname.match(/^\/api\/scenes\/([0-9a-f-]{36})$/i)?.[1] || "";
+  const [scene] = await supabaseSelect("learning_scenes", "id,scene_type,status,english_summary,cantonese_summary,jyutping_summary", `id=eq.${encodeURIComponent(sceneId)}&limit=1`);
+  if (!scene) return sendJson(res, { error: "Scene not found", requestId }, 404);
+  const jobs = await supabaseSelect("ai_processing_jobs", "job_type,status,attempt_count,created_at,completed_at", `learning_scene_id=eq.${scene.id}&order=created_at.asc`);
+  const activeJob = [...jobs].reverse().find((job) => job.status === "running" || job.status === "queued");
+  return sendJson(res, {
+    id: scene.id,
+    type: scene.scene_type,
+    status: scene.status,
+    processingStage: activeJob?.job_type === "vision" ? "objects" : activeJob?.job_type === "cantonese_expression" ? "cantonese" : scene.status === "ready" ? "audio" : "upload",
+    englishSummary: scene.english_summary || "",
+    cantoneseSummary: scene.cantonese_summary || "",
+    jyutpingSummary: scene.jyutping_summary || "",
+    jobs,
+    requestId,
   });
 }
 
@@ -581,7 +741,7 @@ function photoUnderstandingProvider() {
 }
 
 function videoUnderstandingProvider() {
-  return String(env.VIDEO_UNDERSTANDING_PROVIDER || "openai_frames").trim().toLowerCase();
+  return "openai_frames";
 }
 
 function openAiVisionModel() {
@@ -823,7 +983,11 @@ async function analyzeSceneMedia({ buffer, mimeType, mediaType, videoFrames = []
   return analyzeWithGemini({ buffer, mimeType, mediaType });
 }
 
-async function analyzeVideoFramesWithOpenAi({ frames, mediaBytes }) {
+async function analyzeVideoFramesWithOpenAi(args) {
+  return retryTransient(async () => analyzeVideoFramesWithOpenAiOnce(args), { label: "OpenAI video frame analysis" });
+}
+
+async function analyzeVideoFramesWithOpenAiOnce({ frames, mediaBytes }) {
   if (!env.OPENAI_API_KEY) throw new Error("Missing OPENAI_API_KEY for OpenAI video understanding");
 
   const model = openAiVideoModel();
@@ -1219,7 +1383,11 @@ async function localizeAndQaCantonese(analysis, context = {}) {
   return normalizeLocalizedResult(localized, analysis);
 }
 
-async function callOpenAiJson({ taskType, messages, temperature, mediaBytes }) {
+async function callOpenAiJson(args) {
+  return retryTransient(async () => callOpenAiJsonOnce(args), { label: `OpenAI ${args.taskType}` });
+}
+
+async function callOpenAiJsonOnce({ taskType, messages, temperature, mediaBytes }) {
   const model = env.OPENAI_TEXT_MODEL || "gpt-5";
   const started = Date.now();
   const body = {
@@ -1428,6 +1596,18 @@ async function uploadToSupabaseStorage(bucket, path, buffer, contentType) {
   }
 }
 
+async function downloadOptionalStorageObject(bucket, path) {
+  const response = await fetch(`${env.SUPABASE_URL}/storage/v1/object/${bucket}/${path}`, {
+    headers: {
+      apikey: secretKey(),
+      authorization: `Bearer ${secretKey()}`,
+    },
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`Supabase storage download failed: ${response.status} ${(await response.text()).slice(0, 240)}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
 async function deleteSupabaseStorageObjects(bucket, paths) {
   const response = await fetch(`${env.SUPABASE_URL}/storage/v1/object/${bucket}`, {
     method: "DELETE",
@@ -1500,6 +1680,21 @@ async function supabaseUpsert(table, row, onConflict) {
     const errorText = await response.text();
     throw new Error(`Supabase upsert ${table} failed: ${response.status} ${errorText}`);
   }
+  return response.json();
+}
+
+async function supabaseUpdate(table, row, query) {
+  const response = await fetch(`${env.SUPABASE_URL}/rest/v1/${table}?${query}`, {
+    method: "PATCH",
+    headers: {
+      apikey: secretKey(),
+      authorization: `Bearer ${secretKey()}`,
+      "content-type": "application/json",
+      prefer: "return=representation",
+    },
+    body: JSON.stringify(row),
+  });
+  if (!response.ok) throw new Error(`Supabase update ${table} failed: ${response.status} ${(await response.text()).slice(0, 300)}`);
   return response.json();
 }
 
@@ -1723,6 +1918,36 @@ async function serveStatic(req, res) {
 function sendJson(res, payload, status = 200) {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(payload));
+}
+
+async function retryTransient(operation, { attempts = 2, label = "operation" } = {}) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (attempt >= attempts || !isRetryableError(error)) throw error;
+      console.warn(`${label} attempt ${attempt} failed; retrying: ${error.message || error}`);
+      await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+    }
+  }
+  throw lastError;
+}
+
+function isRetryableError(error) {
+  const message = String(error?.message || error);
+  return /\b(408|409|429|500|502|503|504)\b|fetch failed|timed out|unexpected (?:end|token)|JSON/i.test(message);
+}
+
+function safeDiagnostic(error) {
+  const message = String(error?.message || error);
+  if (/429/.test(message)) return "OpenAI is rate-limited; retry shortly.";
+  if (/timed out|504/.test(message)) return "The AI provider timed out; retry the processing stage.";
+  if (/JSON|Unexpected token|Unexpected end/i.test(message)) return "OpenAI returned malformed structured output; automatic retry was exhausted.";
+  if (/Missing OPENAI_API_KEY/.test(message)) return "OpenAI video analysis is not configured.";
+  if (/frames are missing|sampled video frames/i.test(message)) return "No usable sampled video frames reached the server.";
+  return "A backend processing stage failed. Use the request ID to locate the server log.";
 }
 
 async function loadEnv() {
